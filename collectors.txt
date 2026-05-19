@@ -1,0 +1,288 @@
+Build exactly 6 analyzers:
+
+Password Policy ✅ (DONE)
+
+SPN / Kerberoast (IN PROGRESS)
+
+Privileged Accounts
+
+Service Account Hygiene
+
+Stale Users & Computers
+
+GPO Baseline (minimal)
+
+mkdir C:\ADShield
+mkdir C:\ADShield\collectors
+mkdir C:\ADShield\output
+
+Get-ADDefaultDomainPasswordPolicy | Format-List
+
+#password policy
+
+$policy = Get-ADDefaultDomainPasswordPolicy
+
+$policyObject = [PSCustomObject]@{
+    DomainName               = $policy.DomainName
+    MinPasswordLength        = $policy.MinPasswordLength
+    PasswordHistoryCount     = $policy.PasswordHistoryCount
+    ComplexityEnabled        = $policy.ComplexityEnabled
+    MaxPasswordAgeDays       = $policy.MaxPasswordAge.Days
+    MinPasswordAgeDays       = $policy.MinPasswordAge.Days
+    LockoutThreshold         = $policy.LockoutThreshold
+    LockoutDurationMinutes   = $policy.LockoutDuration.TotalMinutes
+    LockoutWindowMinutes     = $policy.LockoutObservationWindow.TotalMinutes
+    CollectedAt              = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+}
+
+$policyObject | ConvertTo-Json -Depth 3 | Out-File C:\ADShield\output\password_policy.json -Encoding UTF8
+
+| Control ID | Control Name        |
+| ---------- | ------------------- |
+| PP-01      | Password Length     |
+| PP-02      | Password Complexity |
+| PP-03      | Password History    |
+| PP-04      | Account Lockout     |
+| PP-05      | Password Aging      |
+
+| Severity      | Score |
+| ------------- | ----- |
+| Informational | 5     |
+| Low           | 15    |
+| Medium        | 35    |
+| High          | 65    |
+| Critical      | 90    |
+
+| Control ID | Check                   |
+| ---------- | ----------------------- |
+| KR-01      | Account has SPN         |
+| KR-02      | Password never expires  |
+| KR-03      | Account is privileged   |
+| KR-04      | Account inactive        |
+| KR-05      | Service naming mismatch |
+
+| Condition                    | Severity        |
+| ---------------------------- | --------------- |
+| SPN + Domain Admin           | 🔥 **CRITICAL** |
+| SPN + Enterprise Admin       | 🔥 **CRITICAL** |
+| SPN + local admin on servers | 🔴 HIGH         |
+| SPN + delegated AD rights    | 🔴 HIGH         |
+| SPN + standard user          | 🟡 CONTEXTUAL   |
+
+| Account Type                            | Risk Multiplier | Reason                   |
+| --------------------------------------- | --------------- | ------------------------ |
+| Built-in managed service account (gMSA) | LOW             | Auto-rotated secrets     |
+| Application service account             | MEDIUM          | Often long-lived         |
+| Human user account                      | HIGH            | Password reuse, phishing |
+| Shared service account                  | HIGH            | Unknown ownership        |
+
+| Condition                        | Risk      |
+| -------------------------------- | --------- |
+| Password never expires           | 🔴 HIGH   |
+| Password age > 180 days          | 🔴 HIGH   |
+| Password age 90–180 days         | 🟠 MEDIUM |
+| Password < domain minimum length | 🔴 HIGH   |
+| gMSA                             | 🟢 INFO   |
+
+| Condition                | Risk      |
+| ------------------------ | --------- |
+| Last logon > 180 days    | 🔴 HIGH   |
+| Never logged in          | 🔴 HIGH   |
+| Last logon 90–180 days   | 🟠 MEDIUM |
+| Actively used (<30 days) | 🟢 INFO   |
+
+| Condition             | Impact                    |
+| --------------------- | ------------------------- |
+| No account lockout    | 🔴 Amplifies brute-force  |
+| Weak password policy  | 🔴 Amplifies cracking     |
+| NTLM allowed          | 🟠 Amplifies fallback     |
+| LDAP signing disabled | 🟠 Enables relay chaining |
+
+Get-ADUser -Filter * -Properties `
+    ServicePrincipalName,
+    PasswordNeverExpires,
+    PasswordLastSet,
+    LastLogonDate,
+    MemberOf,
+    Enabled,
+    Description |
+Where-Object { $_.ServicePrincipalName -and $_.Enabled -eq $true } |
+ForEach-Object {
+
+    $isPrivileged = $_.MemberOf -match "Domain Admins|Enterprise Admins|Administrators"
+
+    [PSCustomObject]@{
+        SamAccountName        = $_.SamAccountName
+        DistinguishedName    = $_.DistinguishedName
+        ServicePrincipalName = $_.ServicePrincipalName
+        PasswordNeverExpires = $_.PasswordNeverExpires
+        PasswordLastSet      = $_.PasswordLastSet
+        LastLogonDate        = $_.LastLogonDate
+        Enabled              = $_.Enabled
+        IsPrivileged         = [bool]$isPrivileged
+        Description          = $_.Description
+    }
+
+} | ConvertTo-Json -Depth 4 |
+Out-File C:\ADShield\output\spn_accounts.json -Encoding UTF8
+
+| Control | Collected Field                 |
+| ------- | ------------------------------- |
+| PA-01   | `PrivilegedGroups`              |
+| PA-02   | `PasswordNeverExpires`          |
+| PA-03   | `LastLogonDate`                 |
+| PA-05   | (cross-analyzer with SPN later) |
+| PA-06   | `Description`                   |
+| PA-07   | `Enabled`                       |
+
+
+Get-ADUser -Filter * -Properties `
+    MemberOf,
+    PasswordNeverExpires,
+    PasswordLastSet,
+    LastLogonDate,
+    Enabled,
+    Description |
+Where-Object {
+    $_.MemberOf -match "Domain Admins|Enterprise Admins|Schema Admins|Administrators"
+} |
+ForEach-Object {
+
+    $privGroups = $_.MemberOf | Where-Object {
+        $_ -match "Domain Admins|Enterprise Admins|Schema Admins|Administrators"
+    }
+
+    [PSCustomObject]@{
+        SamAccountName        = $_.SamAccountName
+        DistinguishedName    = $_.DistinguishedName
+        PrivilegedGroups     = $privGroups
+        PasswordNeverExpires = $_.PasswordNeverExpires
+        PasswordLastSet      = if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString("o") } else { $null }
+        LastLogonDate        = if ($_.LastLogonDate) { $_.LastLogonDate.ToString("o") } else { $null }
+        Enabled              = $_.Enabled
+        Description          = $_.Description
+    }
+
+} | ConvertTo-Json -Depth 4 |
+Out-File "C:\ADShield\output\privileged_accounts.json" -Encoding UTF8
+
+Get-ADUser -Filter * -Properties `
+    LastLogonDate,
+    PasswordLastSet,
+    Enabled,
+    Description |
+ForEach-Object {
+    [PSCustomObject]@{
+        SamAccountName     = $_.SamAccountName
+        DistinguishedName = $_.DistinguishedName
+        LastLogonDate     = if ($_.LastLogonDate) { $_.LastLogonDate.ToString("o") } else { $null }
+        PasswordLastSet   = if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString("o") } else { $null }
+        Enabled            = $_.Enabled
+        Description        = $_.Description
+    }
+} | ConvertTo-Json -Depth 4 |
+Out-File C:\ADShield\output\users_activity.json -Encoding UTF8
+
+Get-ADComputer -Filter * -Properties `
+    LastLogonDate,
+    Enabled |
+ForEach-Object {
+    [PSCustomObject]@{
+        Name              = $_.Name
+        DistinguishedName = $_.DistinguishedName
+        LastLogonDate     = if ($_.LastLogonDate) { $_.LastLogonDate.ToString("o") } else { $null }
+        Enabled            = $_.Enabled
+    }
+} | ConvertTo-Json -Depth 4 |
+Out-File C:\ADShield\output\computers_activity.json -Encoding UTF8
+
+| Control ID | Control Name                       | Trigger Condition                        | Severity | Exclusions                |
+| ---------- | ---------------------------------- | ---------------------------------------- | -------- | ------------------------- |
+| **SU-01**  | Inactive User Account              | Never logged in OR last logon > 180 days | HIGH     | `Administrator`, `krbtgt` |
+| **SU-01**  | Inactive User Account              | Last logon 90–180 days                   | MEDIUM   | `Administrator`, `krbtgt` |
+| **SU-02**  | Disabled User Account Not Removed  | `Enabled = false`                        | MEDIUM   | None                      |
+| **SU-03**  | Password Not Rotated for Long Time | Password last set > 180 days             | MEDIUM   | `krbtgt`                  |
+| **SU-04**  | Unidentified User Account          | Description is empty or null             | LOW      | None                      |
+
+| Control ID | Control Name                          | Trigger Condition                        | Severity | Exclusions         |
+| ---------- | ------------------------------------- | ---------------------------------------- | -------- | ------------------ |
+| **SC-01**  | Inactive Computer Account             | Never logged in OR last logon > 180 days | HIGH     | Domain Controllers |
+| **SC-01**  | Inactive Computer Account             | Last logon 90–180 days                   | MEDIUM   | Domain Controllers |
+| **SC-02**  | Disabled Computer Account Not Removed | `Enabled = false`                        | MEDIUM   | None               |
+
+
+
+| Control ID | Control Name                               | Trigger Condition                                               | Severity   | Notes                           |
+| ---------- | ------------------------------------------ | --------------------------------------------------------------- | ---------- | ------------------------------- |
+| **SA-01**  | Service Account with Non-Expiring Password | Service account AND `PasswordNeverExpires = true`               | **HIGH**   | Infinite cracking window        |
+| **SA-02**  | Orphaned Service Account                   | Service account AND `Enabled = true` AND `LastLogonDate = null` | **HIGH**   | Silent persistence risk         |
+| **SA-03**  | Stale Service Account                      | Service account AND `LastLogonDate > 180 days`                  | **MEDIUM** | Long-unused services            |
+| **SA-04**  | Service Account Without Description        | Service account AND `Description is null/empty`                 | **MEDIUM** | No ownership/accountability     |
+| **SA-05**  | Human-Managed Service Account              | Service account AND `PasswordNeverExpires = true` AND NOT gMSA  | **LOW**    | Escalated later via correlation |
+
+
+Get-ADUser -Filter * -Properties `
+    PasswordNeverExpires,
+    PasswordLastSet,
+    LastLogonDate,
+    Enabled,
+    Description |
+ForEach-Object {
+
+    $isService = $_.SamAccountName -match '^(svc_|service)' -or
+                 ($_.Description -match 'service|application')
+
+    if ($isService) {
+        [PSCustomObject]@{
+            SamAccountName     = $_.SamAccountName
+            DistinguishedName = $_.DistinguishedName
+            PasswordNeverExpires = $_.PasswordNeverExpires
+            PasswordLastSet   = if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString("o") } else { $null }
+            LastLogonDate     = if ($_.LastLogonDate) { $_.LastLogonDate.ToString("o") } else { $null }
+            Enabled           = $_.Enabled
+            Description       = $_.Description
+        }
+    }
+
+} | ConvertTo-Json -Depth 4 |
+Out-File C:\ADShield\output\service_accounts.json -Encoding UTF8
+
+
+| Control ID | Control Name                      | What It Checks                         | Severity     |
+| ---------- | --------------------------------- | -------------------------------------- | ------------ |
+| **GB-01**  | SMB Signing Not Enforced          | Domain controllers require SMB signing | **HIGH**     |
+| **GB-02**  | LDAP Signing Not Enforced         | LDAP server signing requirements       | **CRITICAL** |
+| **GB-03**  | LDAP Channel Binding Disabled     | LDAP CBT enabled                       | **HIGH**     |
+| **GB-04**  | NTLMv1 Allowed                    | NTLMv1 usage permitted                 | **HIGH**     |
+| **GB-05**  | NTLM Restriction Weak             | NTLM not restricted to DCs             | **MEDIUM**   |
+| **GB-06**  | Anonymous SID Enumeration Enabled | Anonymous enumeration allowed          | **HIGH**     |
+| **GB-07**  | SMBv1 Enabled                     | Legacy SMBv1 protocol enabled          | **CRITICAL** |
+
+$baseline = @{}
+
+# SMB Signing
+$baseline.SMBSigningRequired = (Get-ItemProperty `
+  "HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters").RequireSecuritySignature
+
+# SMBv1
+$baseline.SMBv1Enabled = (Get-WindowsOptionalFeature `
+  -Online -FeatureName SMB1Protocol).State -eq "Enabled"
+
+# LDAP Signing
+$baseline.LDAPSigning = (Get-ItemProperty `
+  "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters").LDAPServerIntegrity
+
+# LDAP Channel Binding
+$baseline.LDAPChannelBinding = (Get-ItemProperty `
+  "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters").LdapEnforceChannelBinding
+
+# NTLM Level
+$baseline.NTLMLevel = (Get-ItemProperty `
+  "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa").LmCompatibilityLevel
+
+# Anonymous Enumeration
+$baseline.AnonymousSIDEnum = (Get-ItemProperty `
+  "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa").RestrictAnonymous
+
+$baseline | ConvertTo-Json -Depth 3 |
+Out-File C:\ADShield\output\gpo_baseline.json -Encoding UTF8
